@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,15 +12,12 @@ const GH_OWNER = (process.env.GH_OWNER || "").trim();
 const GH_REPO = (process.env.GH_REPO || "").trim();
 const GH_BRANCH = (process.env.GH_BRANCH || "main").trim();
 const GH_FOLDER = (process.env.GH_FOLDER || "hosted-pages").trim().replace(/^\/+|\/+$/g, "");
-const GH_PAGES_BASE = (process.env.GH_PAGES_BASE || "").trim().replace(/\/+$/g, "");
-
-// ঐচ্ছিক: দিলে বট আপলোড করা HTML ফাইলে অটোমেটিক ট্র্যাকিং স্ক্রিপ্ট জুড়ে দেবে
-// উদাহরণ: https://your-app.onrender.com/track
 const TRACK_SERVER_URL = (process.env.TRACK_SERVER_URL || "").trim();
+const SHORT_CODE_LEN = Math.min(8, Math.max(2, Number(process.env.SHORT_CODE_LEN || 3)));
 
 const TG_API = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : "";
+const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
 
-// CORS Middleware
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -30,7 +28,6 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "256kb" }));
 
-// Health & Status Endpoint
 app.get("/", (_req, res) => {
   res.status(200).json({
     status: "ok",
@@ -40,7 +37,6 @@ app.get("/", (_req, res) => {
   });
 });
 
-// Telegram Message Sender
 async function sendTelegramMessage(chatId, text, extra = {}) {
   if (!TG_API || !chatId) return null;
   try {
@@ -61,7 +57,6 @@ async function sendTelegramMessage(chatId, text, extra = {}) {
   }
 }
 
-// Sanitize Filename
 function sanitizeHtmlFilename(rawName = "page.html") {
   const base = String(rawName)
     .split("/")
@@ -75,7 +70,6 @@ function sanitizeHtmlFilename(rawName = "page.html") {
   return `${base || `page-${Date.now()}`}.html`;
 }
 
-// Inject Tracking Script if TRACK_SERVER_URL is provided and not already present
 function injectTrackingScript(html, serverUrl) {
   if (!serverUrl || html.includes("data-tg-tracker-injected")) return html;
 
@@ -139,54 +133,147 @@ function injectTrackingScript(html, serverUrl) {
   return `${html}\n${snippet}`;
 }
 
-// Upload or Update File on GitHub
+function ghHeaders() {
+  return {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+    "User-Agent": "tg-html-host-bot"
+  };
+}
+
+function ghContentApiUrl(repoPath) {
+  const encoded = encodeURIComponent(repoPath).replace(/%2F/g, "/");
+  return `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/contents/${encoded}`;
+}
+
+async function getGitHubFile(repoPath) {
+  const resp = await fetch(`${ghContentApiUrl(repoPath)}?ref=${encodeURIComponent(GH_BRANCH)}`, {
+    headers: ghHeaders()
+  });
+  if (!resp.ok) return null;
+  const json = await resp.json();
+  if (!json?.content) return null;
+  const text = Buffer.from(json.content, "base64").toString("utf8");
+  return { sha: json.sha, text };
+}
+
+async function putGitHubFile(repoPath, contentText, message, sha = null) {
+  const putResp = await fetch(ghContentApiUrl(repoPath), {
+    method: "PUT",
+    headers: ghHeaders(),
+    body: JSON.stringify({
+      message,
+      content: Buffer.from(contentText, "utf8").toString("base64"),
+      branch: GH_BRANCH,
+      ...(sha ? { sha } : {})
+    })
+  });
+  if (!putResp.ok) {
+    const errText = await putResp.text();
+    throw new Error(`GitHub write failed (${putResp.status}): ${errText}`);
+  }
+}
+
+function generateShortCode(len = SHORT_CODE_LEN) {
+  const bytes = crypto.randomBytes(len);
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += CHARS[bytes[i] % CHARS.length];
+  }
+  return out;
+}
+
+// Normalize links map: { [code]: { path, active, name } }
+function normalizeLinks(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [code, val] of Object.entries(raw)) {
+    if (typeof val === "string") {
+      out[code] = { path: val, active: true, name: val.split("/").pop() };
+    } else if (val && typeof val === "object" && val.path) {
+      out[code] = {
+        path: val.path,
+        active: val.active !== false,
+        name: val.name || val.path.split("/").pop()
+      };
+    }
+  }
+  return out;
+}
+
+async function loadLinkMap() {
+  const mapPath = GH_FOLDER ? `${GH_FOLDER}/_links.json` : "_links.json";
+  const existing = await getGitHubFile(mapPath);
+  if (!existing) return { mapPath, sha: null, links: {} };
+  try {
+    const parsed = JSON.parse(existing.text);
+    return { mapPath, sha: existing.sha, links: normalizeLinks(parsed) };
+  } catch {
+    return { mapPath, sha: existing.sha, links: {} };
+  }
+}
+
+async function registerShortLink(repoPath, fileName, baseUrl) {
+  const { mapPath, sha, links } = await loadLinkMap();
+
+  let code = Object.entries(links).find(([, item]) => item.path === repoPath)?.[0];
+  if (!code) {
+    do {
+      code = generateShortCode(SHORT_CODE_LEN);
+    } while (links[code]);
+  }
+
+  links[code] = {
+    path: repoPath,
+    active: true,
+    name: fileName
+  };
+
+  await putGitHubFile(
+    mapPath,
+    JSON.stringify(links, null, 2),
+    `Register/enable short code ${code} -> ${repoPath}`,
+    sha
+  );
+
+  const shortUrl = baseUrl ? `${baseUrl.replace(/\/+$/g, "")}/s/${code}` : `/s/${code}`;
+  return { code, shortUrl };
+}
+
+async function setShortLinkStatus(code, active) {
+  const cleanCode = String(code || "").trim().toLowerCase();
+  const { mapPath, sha, links } = await loadLinkMap();
+  if (!links[cleanCode]) {
+    return { ok: false, reason: "not_found" };
+  }
+  links[cleanCode].active = Boolean(active);
+  await putGitHubFile(
+    mapPath,
+    JSON.stringify(links, null, 2),
+    `${active ? "Enable" : "Disable"} short code ${cleanCode}`,
+    sha
+  );
+  return { ok: true, item: links[cleanCode] };
+}
+
 async function uploadHtmlToGitHub(fileName, htmlContent) {
   if (!GITHUB_TOKEN || !GH_OWNER || !GH_REPO) {
     throw new Error("GitHub env vars missing (GITHUB_TOKEN, GH_OWNER, GH_REPO)");
   }
 
   const repoPath = GH_FOLDER ? `${GH_FOLDER}/${fileName}` : fileName;
-  const encodedPath = encodeURIComponent(repoPath).replace(/%2F/g, "/");
-  const apiUrl = `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/contents/${encodedPath}`;
+  const existing = await getGitHubFile(repoPath);
+  await putGitHubFile(
+    repoPath,
+    htmlContent,
+    `Publish ${repoPath} via Telegram Bot`,
+    existing?.sha || null
+  );
 
-  const headers = {
-    Authorization: `Bearer ${GITHUB_TOKEN}`,
-    Accept: "application/vnd.github+json",
-    "Content-Type": "application/json",
-    "User-Agent": "tg-html-host-bot"
-  };
-
-  let existingSha = null;
-  const checkResp = await fetch(`${apiUrl}?ref=${encodeURIComponent(GH_BRANCH)}`, { headers });
-  if (checkResp.ok) {
-    const existing = await checkResp.json();
-    if (existing?.sha) existingSha = existing.sha;
-  }
-
-  const putResp = await fetch(apiUrl, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({
-      message: `Publish ${repoPath} via Telegram Bot`,
-      content: Buffer.from(htmlContent, "utf8").toString("base64"),
-      branch: GH_BRANCH,
-      ...(existingSha ? { sha: existingSha } : {})
-    })
-  });
-
-  if (!putResp.ok) {
-    const errText = await putResp.text();
-    throw new Error(`GitHub upload failed (${putResp.status}): ${errText}`);
-  }
-
-  const liveUrl = GH_PAGES_BASE
-    ? `${GH_PAGES_BASE}/${repoPath}`
-    : `https://${GH_OWNER}.github.io/${GH_REPO}/${repoPath}`;
-
-  return { repoPath, liveUrl };
+  return { repoPath };
 }
 
-// Download File from Telegram
 async function downloadTelegramFileText(fileId) {
   const infoResp = await fetch(`${TG_API}/getFile?file_id=${encodeURIComponent(fileId)}`);
   const info = await infoResp.json();
@@ -203,8 +290,40 @@ async function downloadTelegramFileText(fileId) {
   return fileResp.text();
 }
 
-// Handle Telegram Messages
-async function handleTelegramUpdate(update) {
+app.get("/s/:code", async (req, res) => {
+  try {
+    const code = String(req.params.code || "").trim().toLowerCase();
+    if (!code || !/^[a-z0-9]{2,12}$/.test(code)) {
+      return res.status(404).send("Not found");
+    }
+
+    const { links } = await loadLinkMap();
+    const entry = links[code];
+    if (!entry || !entry.path) {
+      return res.status(404).send("Short link not found");
+    }
+
+    if (entry.active === false) {
+      return res
+        .status(423)
+        .set("Content-Type", "text/html; charset=utf-8")
+        .send("<h3>এই পেজটি বর্তমানে বন্ধ রাখা হয়েছে।</h3>");
+    }
+
+    const file = await getGitHubFile(entry.path);
+    if (!file) {
+      return res.status(404).send("Page not found");
+    }
+
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    return res.status(200).send(file.text);
+  } catch (err) {
+    console.error("/s/:code error:", err);
+    return res.status(500).send("Server error");
+  }
+});
+
+async function handleTelegramUpdate(update, publicOrigin) {
   const msg = update?.message;
   if (!msg) return;
 
@@ -214,16 +333,79 @@ async function handleTelegramUpdate(update) {
     return;
   }
 
-  if (msg.text === "/start" || msg.text === "/help") {
+  const text = (msg.text || "").trim();
+  const baseOrigin =
+    process.env.PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    publicOrigin ||
+    "";
+
+  if (text === "/start" || text === "/help") {
     await sendTelegramMessage(
       chatId,
       [
         "🤖 *TG HTML Host & Tracker Bot চালু আছে*",
         "",
-        "• একটি `.html` ফাইল পাঠালে সেটি GitHub-এ আপলোড হয়ে লাইভ লিংক পাবেন।",
-        "• যেসব ফিল্ডের তথ্য চান সেগুলোতে `data-tg=\"লেবেল\"` এবং বাটনে `data-tg-send` (বা `<form>`) রাখুন।",
-        `• অটো-স্ক্রিপ্ট ইনজেকশন: ${TRACK_SERVER_URL ? "সক্রিয় ✅" : "নিষ্ক্রিয় (TRACK_SERVER_URL সেট করলে চালু হবে)"}`
+        "• `.html` ফাইল পাঠালে ছোট লিংক (`/s/কোড`) তৈরি হবে।",
+        "• `/list` — সব ফাইল ও লিংকের তালিকা (চালু/বন্ধ অবস্থা)।",
+        "• `/off <কোড>` — লিংক সাময়িকভাবে বন্ধ করুন।",
+        "• `/on <কোড>` — বন্ধ লিংক আবার চালু করুন।"
       ].join("\n"),
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (text === "/list") {
+    const { links } = await loadLinkMap();
+    const entries = Object.entries(links);
+    if (!entries.length) {
+      await sendTelegramMessage(chatId, "📂 এখনো কোনো HTML ফাইল হোস্ট করা হয়নি।");
+      return;
+    }
+
+    const lines = entries.map(([code, item]) => {
+      const status = item.active !== false ? "🟢 চালু" : "🔴 বন্ধ";
+      const link = baseOrigin ? `${baseOrigin.replace(/\/+$/g, "")}/s/${code}` : `/s/${code}`;
+      return `${status} \`${code}\` — *${item.name}*\n🔗 ${link}`;
+    });
+
+    await sendTelegramMessage(chatId, `📋 *হোস্ট করা ফাইলের তালিকা:*\n\n${lines.join("\n\n")}`, {
+      parse_mode: "Markdown"
+    });
+    return;
+  }
+
+  const offMatch = text.match(/^\/off\s+([a-z0-9]{2,12})$/i);
+  if (offMatch) {
+    const code = offMatch[1].toLowerCase();
+    const res = await setShortLinkStatus(code, false);
+    if (!res.ok) {
+      await sendTelegramMessage(chatId, `⚠️ \`${code}\` কোডের কোনো লিংক পাওয়া যায়নি।`, {
+        parse_mode: "Markdown"
+      });
+      return;
+    }
+    await sendTelegramMessage(chatId, `🔴 \`${code}\` (*${res.item.name}*) বন্ধ করা হয়েছে।`, {
+      parse_mode: "Markdown"
+    });
+    return;
+  }
+
+  const onMatch = text.match(/^\/on\s+([a-z0-9]{2,12})$/i);
+  if (onMatch) {
+    const code = onMatch[1].toLowerCase();
+    const res = await setShortLinkStatus(code, true);
+    if (!res.ok) {
+      await sendTelegramMessage(chatId, `⚠️ \`${code}\` কোডের কোনো লিংক পাওয়া যায়নি।`, {
+        parse_mode: "Markdown"
+      });
+      return;
+    }
+    const link = baseOrigin ? `${baseOrigin.replace(/\/+$/g, "")}/s/${code}` : `/s/${code}`;
+    await sendTelegramMessage(
+      chatId,
+      `🟢 \`${code}\` (*${res.item.name}*) আবার চালু হয়েছে!\n🔗 ${link}`,
       { parse_mode: "Markdown" }
     );
     return;
@@ -248,15 +430,15 @@ async function handleTelegramUpdate(update) {
       }
 
       const safeName = sanitizeHtmlFilename(doc.file_name);
-      const { repoPath, liveUrl } = await uploadHtmlToGitHub(safeName, htmlContent);
+      const { repoPath } = await uploadHtmlToGitHub(safeName, htmlContent);
+      const { code, shortUrl } = await registerShortLink(repoPath, safeName, baseOrigin);
 
       await sendTelegramMessage(
         chatId,
         [
-          "✅ *ফাইল সফলভাবে পাবলিশ হয়েছে!*",
-          `📄 ফাইল: \`${repoPath}\``,
-          `🌐 লিংক: ${liveUrl}`,
-          "ℹ️ GitHub Pages-এ নতুন ফাইল লাইভ হতে কয়েক সেকেন্ড থেকে ১ মিনিট লাগতে পারে।"
+          "✅ *পাবলিশ হয়েছে!*",
+          `🔗 ছোট লিংক: ${shortUrl}`,
+          `🔑 কোড: \`${code}\` (\`/off ${code}\` / \`/on ${code}\`)`
         ].join("\n"),
         { parse_mode: "Markdown" }
       );
@@ -267,9 +449,9 @@ async function handleTelegramUpdate(update) {
   }
 }
 
-// Telegram Long Polling
 let pollingOffset = 0;
 let pollingActive = false;
+let latestOrigin = "";
 
 async function startTelegramPolling() {
   if (!TG_API || pollingActive) return;
@@ -289,7 +471,7 @@ async function startTelegramPolling() {
       if (data?.ok && Array.isArray(data.result)) {
         for (const item of data.result) {
           pollingOffset = item.update_id + 1;
-          await handleTelegramUpdate(item);
+          await handleTelegramUpdate(item, latestOrigin);
         }
       }
     } catch (err) {
@@ -299,7 +481,14 @@ async function startTelegramPolling() {
   }
 }
 
-// Tracking Endpoint for Visits & data-tg Inputs
+app.use((req, _res, next) => {
+  if (!latestOrigin && req.headers.host) {
+    const proto = req.headers["x-forwarded-proto"] || "https";
+    latestOrigin = `${proto}://${req.headers.host}`;
+  }
+  next();
+});
+
 app.post("/track", async (req, res) => {
   try {
     const { event, page, url, data } = req.body || {};
@@ -335,7 +524,5 @@ app.post("/track", async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
-  if (!BOT_TOKEN) console.warn("Warning: BOT_TOKEN is not set");
-  if (!OWNER_CHAT_ID) console.warn("Warning: CHAT_ID is not set");
   startTelegramPolling();
 });
